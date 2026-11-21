@@ -35,3 +35,9 @@ N_pde = 5000 # points for PDE
 # Mapping Coordinates parameters
 xi_min = -1.0
 xi_max = 0.99 # not 1.0 to avoid inf values
+
+
+# nornamlized values
+tau_start = c0 * t_start
+tau_end = c0 * t_end
+Z0 = np.sqrt(mu_0 / eps_0)

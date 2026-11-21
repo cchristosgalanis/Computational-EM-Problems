@@ -18,7 +18,6 @@ def collocation_points(N_pde: int, t_start: float, t_end: float, device: str="cp
     pde_points[:,1] = pde_points[:,1] * (2.0*np.pi)
 
     # time sampling
-    t = t_start + torch.rand(cfg.N_pde, dtype=torch.float32, device=device) * (t_end - t_start)
     pde_points[:,2] = t_start + pde_points[:,2] * (t_end - t_start)
 
     pde_points.requires_grad_(True)
@@ -76,12 +75,11 @@ def residual_function(model, pde_points, prev_model=None) -> torch.Tensor:
     # create space for dielectric value
     x_pos = model.xc + r * torch.cos(theta)
     eps_r = torch.where(x_pos >= cfg.x_interface, cfg.eps_r, 1.0)
-    c_2 = (cfg.c0**2) / eps_r
 
     # PDE residual function
-    R = d2Hz_dt2 - c_2 * laplacian_Hz
+    R =  d2Hz_dt2 - (1.0/eps_r) * laplacian_Hz
 
-    return torch.mean(R**2)
+    return torch.mean(((r**2)*R)**2)
 
 
 # training function
@@ -95,13 +93,13 @@ def train_time_marching(
     device: str = "cpu"
 ):
     trained_models = []
-    dt_window = (cfg.t_end - cfg.t_start) / num_windows
+    dt_window = (cfg.tau_end - cfg.tau_start) / num_windows
     prev_model = None
 
     current_model = model.to(device)
 
     for w in range(num_windows):
-        t_w_start = cfg.t_start + w * dt_window
+        t_w_start = cfg.tau_start + w * dt_window
         t_w_end = t_w_start + dt_window
 
         print(f"Time Window {w+1}/{num_windows}: t in [{t_w_start:.3e}, {t_w_end:.3e}] s")

@@ -19,8 +19,8 @@ class Sine(nn.Module):
 
 # MH-PINN solver class
 class MH_PINN(nn.Module):
-    def __init__(self, hidden_layers=[9], first_omega0=30.0, hidden_omega0=5.0, R_in=1.2, L=1.5, center=(1.0,0.5),
-                 gauss_pulse=(2.0, 0.5, 0.3, 0.1), t_start = 0.0): # gauss_pulse = (H-, mean_x, mean_y, sigma_g)
+    def __init__(self, hidden_layers=[9], first_omega0=30.0, hidden_omega0=5.0, R_in=1e-4, L=0.5, center=(1.0,0.5),
+                 gauss_pulse=(2.0, 0.5, 0.3, 0.1), t_start = 0.0): # gauss_pulse = (H0, mean_x, mean_y, sigma_g)
         
         super(MH_PINN, self).__init__()
 
@@ -37,7 +37,8 @@ class MH_PINN(nn.Module):
 
         # Stream1 : FCNN Stream ((xi, theta, t) -> inputs | 1 output N (Neural envelope))
 
-        layer_sizes = [3] + hidden_layers + [1]
+        # layers
+        layer_sizes = [4] + hidden_layers + [1]
         self.network = nn.ModuleList()
 
         for i in range(len(layer_sizes)-1):
@@ -70,7 +71,7 @@ class MH_PINN(nn.Module):
 
     # compute r 
     def map_r(self, xi: torch.Tensor) -> torch.Tensor:
-        return self.R_in + self.L * (1.0+xi) / (1.0-xi + 1e-8) # r= Rin + L * (1+ξ)/(1-ξ)
+        return self.R_in + self.L * (1.0+xi) / (1.0-xi + 1e-8) # r = Rin + L * (1+ξ)/(1-ξ)
 
     # compute jacobian and jacobian's derivative
     def map_jacobian(self, xi: torch.Tensor) -> torch.Tensor:
@@ -95,7 +96,7 @@ class MH_PINN(nn.Module):
     # Hard constraints | Deterministc Funtioncs Φ(r) & H0(r, theta)
     # Φ(r) factor
     def radiation_factor(self, r: torch.Tensor) -> torch.Tensor:
-        return 1.0 / torch.sqrt(r + 1e-8)
+        return 1.0 / torch.sqrt(r + 0.5) # assume that in near field value won't inf
 
     # initial pulse factor
     def gaussian_pulse(self, r: torch.Tensor, theta: torch.Tensor) -> torch.Tensor:
@@ -107,11 +108,11 @@ class MH_PINN(nn.Module):
 
     # Forward pass
     def forward(self, xi: torch.Tensor, theta: torch.Tensor, t: torch.Tensor, prev_model=None) -> torch.Tensor:
-        # normalize inputs for FCNN stream
-        theta_norm = (theta / np.pi) - 1.0
         t_norm = t - self.t_start # norm
+        cos_theta = torch.cos(theta)
+        sin_theta = torch.sin(theta)
 
-        inputs = torch.cat([xi, theta_norm, t_norm], dim=1)
+        inputs = torch.cat([xi, cos_theta, sin_theta, t_norm], dim=1)
 
         # predict Neural envelope | stream1
         h = inputs
@@ -128,25 +129,32 @@ class MH_PINN(nn.Module):
 
         if active_prev is None:
             H0 = self.gaussian_pulse(r, theta)
+            V0 = torch.zeros_like(H0)
         else:
-            with torch.no_grad():
-                H0 = active_prev(xi, theta, torch.full_like(t, self.t_start))
+            with torch.enable_grad():
+                t_prev = torch.full_like(t, self.t_start).detach().requires_grad_(True)
+                H0_prev =  active_prev(xi.detach(), theta.detach(), t_prev)
+                V0_prev = torch.autograd.grad(
+                    H0_prev,
+                    t_prev,
+                    grad_outputs=torch.ones_like(H0_prev),
+                    create_graph=False
+                )[0]
+                H0 = H0_prev.detach()
+                V0 = V0_prev.detach()
 
-        # E constuct
-        E_envelope = (H0 / Phi) + (t**2) * N_envelope
+        # E envelope constract
+        E_envelope = ((H0 + V0 * t_norm) / Phi) + (t_norm**2) * N_envelope
 
-        Hz_pred = Phi * E_envelope
-
-
-        return Hz_pred
+        return Phi * E_envelope
 
     
 
 def predict_hz_at_time(trained_models, x_grid, y_grid, t_value, device):
     num_windows = len(trained_models)
-    dt_window = (cfg.t_end - cfg.t_start) / num_windows
+    dt_window = (cfg.tau_end - cfg.tau_start) / num_windows
 
-    window_idx = int((t_value - cfg.t_start) / dt_window)
+    window_idx = int((t_value - cfg.tau_start) / dt_window)
     window_idx = min(max(window_idx, 0), num_windows - 1)
 
     active_model = trained_models[window_idx]
@@ -179,20 +187,20 @@ if __name__ == "__main__":
         hidden_layers=hidden_layers,
         first_omega0=30.0,
         hidden_omega0=5.0,
-        R_in=1.2,
-        L=1.5,
+        R_in=1e-4,
+        L=0.5,
         center=(1.0, 0.5),
         gauss_pulse=(2.0, 0.5, 0.3, 0.1),
         t_start=cfg.t_start
     )
 
     # training
-    num_windows = 15
+    num_windows = 3
     trained_models = fn.train_time_marching(
         model=model,
         num_windows=num_windows,
-        adam_epochs=2000,
-        lbfgs_max_iter=1000,
+        adam_epochs=500,
+        lbfgs_max_iter=500,
         lr_adam=1e-4,
         lr_lbfgs=0.05,
         device=str(device)
@@ -203,17 +211,17 @@ if __name__ == "__main__":
     y_vals = np.linspace(cfg.y_start, cfg.y_end, 200)
     X_grid, Y_grid = np.meshgrid(x_vals, y_vals, indexing='ij')
 
-    target_times = np.linspace(cfg.t_start, cfg.t_end, 4)
+    target_times = np.linspace(cfg.tau_start, cfg.tau_end, 4)
 
     # csv
     all_snapshots_data = []
     for snap_id, t_val in enumerate(target_times):
-        print(f"Exporting Hz data for Snapshot {snap_id} (t = {t_val:.3e} s)...")
+        print(f"Exporting Hz data for Snapshot {snap_id} (t = {t_val/cfg.c0:.3e} s)...")
         Hz_2d = predict_hz_at_time(trained_models, X_grid, Y_grid, t_val, device)
 
         df_snap = pd.DataFrame({
             'snapshot_id': snap_id,
-            'time_s': t_val,
+            'time_s': t_val/cfg.c0,
             'x': X_grid.flatten(),
             'y': Y_grid.flatten(),
             'Hz': Hz_2d.flatten()
