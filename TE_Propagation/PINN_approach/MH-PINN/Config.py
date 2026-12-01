@@ -30,7 +30,7 @@ dx = (x_end - x_start) / (Nx_points - 1)
 dy = (y_end - y_start) / (Ny_points - 1)
 
 # number of points for every condition
-N_pde = 5000 # points for PDE
+N_pde = 10000 # points for PDE
 
 # Mapping Coordinates parameters
 xi_min = -1.0
@@ -41,3 +41,6 @@ xi_max = 0.99 # not 1.0 to avoid inf values
 tau_start = c0 * t_start
 tau_end = c0 * t_end
 Z0 = np.sqrt(mu_0 / eps_0)
+
+# parameters for smooth dielectric
+delta = 0.025

@@ -25,63 +25,78 @@ def collocation_points(N_pde: int, t_start: float, t_end: float, device: str="cp
     return pde_points
 
 
+# function to compute Laplacian operator
+def compute_laplacian(field: torch.Tensor, xi: torch.Tensor, theta: torch.Tensor, model, create_graph: bool=True) -> torch.Tensor:
+    ones = torch.ones_like(field)
+
+    # partial derivatives with respect to xi
+    df_dxi = torch.autograd.grad(
+        field, xi, grad_outputs=ones, create_graph=True, retain_graph=True
+    )[0]
+
+    d2f_dxi2 = torch.autograd.grad(
+        df_dxi, xi, grad_outputs=ones, create_graph=create_graph, retain_graph=True
+    )[0]
+
+    # partial derivatives with respect to theta
+    df_dtheta = torch.autograd.grad(
+        field, theta, grad_outputs=ones, create_graph=True, retain_graph=True
+    )[0]
+
+    d2f_dtheta2 = torch.autograd.grad(
+        df_dtheta, theta, grad_outputs=ones, create_graph=create_graph, retain_graph=True
+    )[0]
+
+    r = model.map_r(xi)
+    J, J_der = model.map_jacobian(xi)
+
+    laplacian = (1.0/J**2)*d2f_dxi2 + ((1.0/(r*J))-(J_der/J**3))*df_dxi + (1.0/r**2)*d2f_dtheta2
+
+    # adding block of code for smooth interface
+
+    # derivative with respect to x
+    df_dx = ((torch.cos(theta) / J) * df_dxi) - ((torch.sin(theta) / r) * df_dtheta)
+
+    # smooth dielectric surface
+    x = model.xc + r*torch.cos(theta)
+    eps_r = 1.0 + ((cfg.eps_r - 1.0) / 2.0) * (1.0 + torch.tanh((x - cfg.x_interface) / cfg.delta))
+    eps_r_der = ((cfg.eps_r - 1.0) / (2*cfg.delta)) * (1 - (torch.tanh((x-cfg.x_interface) / cfg.delta))**2)
+
+
+    return (laplacian / eps_r) - (eps_r_der / (eps_r**2)) * df_dx
+     
 # function to compute residual function
-def residual_function(model, pde_points, prev_model=None) -> torch.Tensor:
+def residual_function(model, xi, theta, t, lap_H0, lap_V0) -> torch.Tensor:
     """
         By using specific approach, there is need only for PDE residual function
     """
 
-    xi = pde_points[:, 0:1]
-    theta = pde_points[:, 1:2]
-    t = pde_points[:, 2:3]
+    U = model.U_compute(xi, theta, t)
+    ones = torch.ones_like(U)
 
-    # get mode's predictions
-    Hz = model(xi, theta, t, prev_model=prev_model)
-    ones = torch.ones_like(Hz)
-
-    # First Derivatives
-    dHz_dt = torch.autograd.grad(
-        Hz, t, grad_outputs=ones, create_graph=True, retain_graph=True
+    # get 2nd derivative of U with respect to time
+    dU_dt = torch.autograd.grad(
+        U, t, grad_outputs=ones, create_graph=True, retain_graph=True
     )[0]
 
-    dHz_dxi = torch.autograd.grad(
-        Hz, xi, grad_outputs=ones, create_graph=True, retain_graph=True
+    d2U_dt2 = torch.autograd.grad(
+        dU_dt, t, grad_outputs=ones, create_graph=True, retain_graph=True
     )[0]
 
-    dHz_dtheta = torch.autograd.grad(
-        Hz, theta, grad_outputs=ones, create_graph=True, retain_graph=True
-    )[0]
+    # compute Laplacian for U
+    lap_U = compute_laplacian(U, xi ,theta, model, create_graph=True)
 
-    # Second order Derivatives
-    d2Hz_dt2 = torch.autograd.grad(
-        dHz_dt, t, grad_outputs=ones, create_graph=True, retain_graph=True
-    )[0]
+    # total Laplacian
+    t_norm = t - model.t_start 
+    lap_Hz = lap_H0 + t_norm * lap_V0 + lap_U
 
-    d2Hz_dxi2 = torch.autograd.grad(
-        dHz_dxi, xi, grad_outputs=ones, create_graph=True, retain_graph=True
-    )[0]
-
-    d2Hz_dtheta2 = torch.autograd.grad(
-        dHz_dtheta, theta, grad_outputs=ones, create_graph=True, retain_graph=True
-    )[0]
-
-    # compute geometry mapping parameters
+    # PDE residual
     r = model.map_r(xi)
-    J, J_der = model.map_jacobian(xi)
+    r_weight = torch.clamp(r**2, max=1.0)
+    R = r_weight * (d2U_dt2 - lap_Hz)
 
-    # compute Laplacian in (ξ,θ)
-    laplacian_Hz = ((1.0/J**2) * d2Hz_dxi2) + ((1.0/(r * J)) - (J_der / J**3)) * (dHz_dxi) + ((1.0/r**2) * d2Hz_dtheta2)
-
-    # create space for dielectric value
-    x_pos = model.xc + r * torch.cos(theta)
-    eps_r = torch.where(x_pos >= cfg.x_interface, cfg.eps_r, 1.0)
-
-    # PDE residual function
-    R =  d2Hz_dt2 - (1.0/eps_r) * laplacian_Hz
-
-    return torch.mean(((r**2)*R)**2)
-
-
+    return torch.mean(R**2)
+    
 # training function
 def train_time_marching(
     model,
@@ -89,37 +104,63 @@ def train_time_marching(
     adam_epochs: int = 2000,
     lbfgs_max_iter: int = 1000,
     lr_adam: float = 1e-4,
-    lr_lbfgs: float = 0.05,
+    lr_lbfgs: float = 1.0,
     device: str = "cpu"
 ):
     trained_models = []
     dt_window = (cfg.tau_end - cfg.tau_start) / num_windows
     prev_model = None
-
     current_model = model.to(device)
 
+    # const points for all time windows
+    # xi_const = (cfg.xi_min + torch.rand(cfg.N_pde,1, dtype=torch.float32, device=device) * (cfg.xi_max - cfg.xi_min)).requires_grad_(True)
+    # theta_const = (torch.rand(cfg.N_pde,1, dtype=torch.float32, device=device) * 2.0 * np.pi).requires_grad_(True)
+
+    # const points for all windows
+    N_global = int(0.75 * cfg.N_pde)
+    N_int = cfg.N_pde - N_global
+
+    xi_global = cfg.xi_min + torch.rand(N_global,1,dtype=torch.float32, device=device) * (cfg.xi_max - cfg.xi_min)
+    theta_global = torch.rand(N_global,1,dtype=torch.float32, device=device) * 2.0 * np.pi
+
+    # cartesian sampling
+    band_half_width = 3.0*cfg.delta
+    x_int = (cfg.x_interface - band_half_width) + torch.rand(N_int, 1, dtype=torch.float32, device=device) * (2.0 * band_half_width)
+    y_int = cfg.y_start + torch.rand(N_int, 1, dtype=torch.float32, device=device) * (cfg.y_end - cfg.y_start)
+    _, xi_int, theta_int = current_model.cart_to_xi_theta(x_int, y_int)
+
+    xi_const = torch.cat([xi_global, xi_int], dim=0).detach().requires_grad_(True)
+    theta_const = torch.cat([theta_global, theta_int], dim=0).detach().requires_grad_(True)
+
+    # initial Laplacian to t=0
+    r_cost = current_model.map_r(xi_const)
+    H0_init = current_model.gaussian_pulse(r_cost, theta_const)
+    lap_H0 = compute_laplacian(H0_init, xi_const, theta_const,current_model, create_graph=False).detach()
+    lap_V0 = torch.zeros_like(lap_H0)
+
+
     for w in range(num_windows):
-        t_w_start = cfg.tau_start + w * dt_window
+        t_w_start = cfg.tau_start + w*dt_window
         t_w_end = t_w_start + dt_window
 
-        print(f"Time Window {w+1}/{num_windows}: t in [{t_w_start:.3e}, {t_w_end:.3e}] s")
+        print(f"Time Window {w+1}/{num_windows}: tau in [{t_w_start:.3e}, {t_w_end:.3e}]")
 
         current_model.t_start = t_w_start
         current_model.prev_model = prev_model
 
-        # create collocation points
-        pde_points = collocation_points(cfg.N_pde, t_w_start, t_w_end, device=device)
+        # random time for curr time window
+        t_col = (t_w_start + torch.rand(cfg.N_pde,1,dtype=torch.float32, device=device) * dt_window).requires_grad_(True)
 
         # Adam optimizer
-        print("\n ===== Adam Training ===")
-        optimizer_adam = torch.optim.Adam(current_model.parameters(), lr=lr_adam)
+        print("==== Adam Training ==== \n")
+        optim_adam = torch.optim.Adam(current_model.parameters(), lr=lr_adam)
         current_model.train()
 
-        for epoch in range(1, adam_epochs + 1):
-            optimizer_adam.zero_grad()
-            loss = residual_function(current_model, pde_points, prev_model=prev_model)
+        for epoch in range(1, adam_epochs+1):
+            optim_adam.zero_grad()
+            loss = residual_function(current_model, xi_const, theta_const, t_col, lap_H0, lap_V0)
             loss.backward()
-            optimizer_adam.step()
+            optim_adam.step()
 
             if epoch == 1 or epoch % 500 == 0 or epoch == adam_epochs:
                 print(f"Window [{w+1}/{num_windows}] | Adam Epoch: {epoch:04d}/{adam_epochs} | Loss: {loss.item():.6e}")
@@ -137,15 +178,29 @@ def train_time_marching(
         lbfgs_step = [0]
         def closure():
             optimizer_lbfgs.zero_grad()
-            loss = residual_function(current_model, pde_points, prev_model=prev_model)
+            loss = residual_function(current_model, xi_const, theta_const, t_col, lap_H0, lap_V0)
             loss.backward()
             if lbfgs_step[0] % 100 == 0:
                 print(f"Window [{w+1}/{num_windows}] | L-BFGS Step: {lbfgs_step[0]:04d} | Loss: {loss.item():.6e}")
             lbfgs_step[0] += 1
             return loss
 
-        optimizer_lbfgs.step(closure)
+        optimizer_lbfgs.step(closure)      
 
+        # addition update for lap_H0 and lap_V0
+        t_end_tensor = torch.full_like(xi_const, fill_value=t_w_end).requires_grad_(True)
+        U_end = current_model.U_compute(xi_const, theta_const, t_end_tensor)
+        dU_dt_end = torch.autograd.grad(
+            U_end, t_end_tensor, grad_outputs=torch.ones_like(U_end), create_graph=True
+        )[0]
+
+        lap_U_end = compute_laplacian(U_end, xi_const, theta_const, current_model, create_graph=False)
+        lap_dU_dt_end = compute_laplacian(dU_dt_end, xi_const, theta_const, current_model, create_graph=False)
+
+        lap_H0 = (lap_H0 + dt_window * lap_V0 + lap_U_end).detach()
+        lap_V0 = (lap_V0 + lap_dU_dt_end).detach()
+
+        # save trained model
         finished_model = copy.deepcopy(current_model)
         finished_model.eval()
         for param in finished_model.parameters():

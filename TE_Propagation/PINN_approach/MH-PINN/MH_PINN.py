@@ -9,7 +9,7 @@ import matplotlib.pylab as plt
 
 # SIREN activation function
 class Sine(nn.Module):
-    def __init__(self, omega0 = 30.0):
+    def __init__(self, omega0 = 5.0):
         super(Sine, self).__init__()
         self.omega0 = omega0
 
@@ -19,12 +19,12 @@ class Sine(nn.Module):
 
 # MH-PINN solver class
 class MH_PINN(nn.Module):
-    def __init__(self, hidden_layers=[9], first_omega0=30.0, hidden_omega0=5.0, R_in=1e-4, L=0.5, center=(1.0,0.5),
+    def __init__(self, hidden_layers=[9], first_omega0=5.0, hidden_omega0=1.0, R_in=1e-4, L=0.5, center=(0.5,0.3),
                  gauss_pulse=(2.0, 0.5, 0.3, 0.1), t_start = 0.0): # gauss_pulse = (H0, mean_x, mean_y, sigma_g)
         
         super(MH_PINN, self).__init__()
 
-        # Geometry variables & Coordinate Mapping
+        # geometry variables & Coordinate Mapping
         self.R_in = R_in
         self.L = L
         self.xc = float(center[0]) # get x
@@ -38,7 +38,7 @@ class MH_PINN(nn.Module):
         # Stream1 : FCNN Stream ((xi, theta, t) -> inputs | 1 output N (Neural envelope))
 
         # layers
-        layer_sizes = [4] + hidden_layers + [1]
+        layer_sizes = [3] + hidden_layers + [1]
         self.network = nn.ModuleList()
 
         for i in range(len(layer_sizes)-1):
@@ -105,24 +105,32 @@ class MH_PINN(nn.Module):
 
         return self.H0 * torch.exp(-((x - self.mean_x)**2 + (y - self.mean_y)**2) / (2.0 * self.sigma_g**2))
 
+    # function to compute U 
+    def U_compute(self, xi: torch.Tensor, theta: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        t_norm = t - self.t_start
+        s_xi = (1.0 + xi) / 2.0;
+        x_s = s_xi * torch.cos(theta)
+        y_s = s_xi * torch.sin(theta)
 
-    # Forward pass
-    def forward(self, xi: torch.Tensor, theta: torch.Tensor, t: torch.Tensor, prev_model=None) -> torch.Tensor:
-        t_norm = t - self.t_start # norm
-        cos_theta = torch.cos(theta)
-        sin_theta = torch.sin(theta)
-
-        inputs = torch.cat([xi, cos_theta, sin_theta, t_norm], dim=1)
-
+        inputs = torch.cat([x_s, y_s, t_norm], dim=1)
+        
         # predict Neural envelope | stream1
         h = inputs
         for layer in self.network:
             h = layer(h)
         N_envelope = h # [N,1]
 
-        # mapping | stream2
         r = self.map_r(xi)
         Phi = self.radiation_factor(r)
+
+        return Phi * (t_norm**2) * N_envelope
+    
+    # Forward pass
+    def forward(self, xi: torch.Tensor, theta: torch.Tensor, t: torch.Tensor, prev_model=None) -> torch.Tensor:
+        t_norm = t - self.t_start # norm
+        # mapping | stream2
+        r = self.map_r(xi)
+        U = self.U_compute(xi, theta, t)
 
         # hard constraints module
         active_prev = prev_model if prev_model is not None else self.prev_model
@@ -143,13 +151,8 @@ class MH_PINN(nn.Module):
                 H0 = H0_prev.detach()
                 V0 = V0_prev.detach()
 
-        # E envelope constract
-        E_envelope = ((H0 + V0 * t_norm) / Phi) + (t_norm**2) * N_envelope
-
-        return Phi * E_envelope
-
+        return H0 + V0 * t_norm + U  # returned magnetic field
     
-
 def predict_hz_at_time(trained_models, x_grid, y_grid, t_value, device):
     num_windows = len(trained_models)
     dt_window = (cfg.tau_end - cfg.tau_start) / num_windows
@@ -185,24 +188,24 @@ if __name__ == "__main__":
     hidden_layers = [128, 128, 128, 128]
     model = MH_PINN(
         hidden_layers=hidden_layers,
-        first_omega0=30.0,
-        hidden_omega0=5.0,
+        first_omega0=5.0,
+        hidden_omega0=1.0,
         R_in=1e-4,
         L=0.5,
-        center=(1.0, 0.5),
+        center=(0.5, 0.3),
         gauss_pulse=(2.0, 0.5, 0.3, 0.1),
         t_start=cfg.t_start
     )
 
     # training
-    num_windows = 3
+    num_windows = 15
     trained_models = fn.train_time_marching(
         model=model,
         num_windows=num_windows,
-        adam_epochs=500,
-        lbfgs_max_iter=500,
-        lr_adam=1e-4,
-        lr_lbfgs=0.05,
+        adam_epochs=1000,
+        lbfgs_max_iter=1000,
+        lr_adam=5e-4,
+        lr_lbfgs=1.0,
         device=str(device)
     )
 
