@@ -7,6 +7,13 @@ import os
 import functions as fn 
 import matplotlib.pylab as plt 
 
+
+"""
+    main file for MH-PINN approach. Have to use a more deep neural network, with more neurons 
+    and use more collocation points
+
+"""
+
 # SIREN activation function
 class Sine(nn.Module):
     def __init__(self, omega0 = 5.0):

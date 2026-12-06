@@ -22,7 +22,7 @@ def collocation_points(N_pde: int, t_start: float, t_end: float, device: str="cp
 
     pde_points.requires_grad_(True)
 
-    return pde_points
+    return pde_points 
 
 
 # function to compute Laplacian operator
