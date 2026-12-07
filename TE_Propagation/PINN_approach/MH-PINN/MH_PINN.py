@@ -81,7 +81,7 @@ class MH_PINN(nn.Module):
         return self.R_in + self.L * (1.0+xi) / (1.0-xi + 1e-8) # r = Rin + L * (1+ξ)/(1-ξ)
 
     # compute jacobian and jacobian's derivative
-    def map_jacobian(self, xi: torch.Tensor) -> torch.Tensor:
+    def map_jacobian(self, xi: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         J = (2*self.L) / ((1-xi + 1e-8)**2)
         J_der = (4*self.L) / ((1-xi + 1e-8)**3)
         return J, J_der
@@ -172,8 +172,8 @@ def predict_hz_at_time(trained_models, x_grid, y_grid, t_value, device):
     active_model.eval()
 
     nx, ny = x_grid.shape
-    x_flat = torch.tensor(x_grid.flatten(), dtype=torch.float32, device=device).unsqueeze(1)
-    y_flat = torch.tensor(y_grid.flatten(), dtype=torch.float32, device=device).unsqueeze(1)
+    x_flat = torch.tensor(x_grid.flatten(), dtype=torch.float64, device=device).unsqueeze(1)
+    y_flat = torch.tensor(y_grid.flatten(), dtype=torch.float64, device=device).unsqueeze(1)
     t_flat = torch.full_like(x_flat, fill_value=t_value)
 
     with torch.no_grad():
@@ -201,20 +201,21 @@ if __name__ == "__main__":
         L=0.5,
         center=(0.5, 0.3),
         gauss_pulse=(2.0, 0.5, 0.3, 0.1),
-        t_start=cfg.t_start
+        t_start=cfg.tau_start
     )
 
     # training
     num_windows = 15
-    trained_models = fn.train_time_marching(
+    trained_models = [fn.train_standard( # or using train_time_merching
         model=model,
-        num_windows=num_windows,
+        #num_windows=num_windows,
         adam_epochs=1000,
         lbfgs_max_iter=1000,
         lr_adam=5e-4,
         lr_lbfgs=1.0,
+        N_pde=30000, # do not use for time-merching approach
         device=str(device)
-    )
+    )]
 
     # plot and csv
     x_vals = np.linspace(cfg.x_start, cfg.x_end, 200)

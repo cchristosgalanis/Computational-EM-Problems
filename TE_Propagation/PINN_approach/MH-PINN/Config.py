@@ -34,7 +34,7 @@ N_pde = 10000 # points for PDE
 
 # Mapping Coordinates parameters
 xi_min = -1.0
-xi_max = 0.99 # not 1.0 to avoid inf values
+xi_max = 0.65 # set to a value between [0.65-0.75]
 
 
 # nornamlized values

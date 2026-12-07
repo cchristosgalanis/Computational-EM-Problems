@@ -9,7 +9,7 @@ def collocation_points(N_pde: int, t_start: float, t_end: float, device: str="cp
     xi_min = cfg.xi_min
     xi_max = cfg.xi_max
 
-    pde_points = torch.rand(N_pde, 3, dtype=torch.float32, device=device)
+    pde_points = torch.rand(N_pde, 3, dtype=torch.float64, device=device)
 
     # xi sampling in [-1, xi_max]
     pde_points[:,0] = xi_min + pde_points[:,0] * (xi_max - xi_min)
@@ -91,9 +91,9 @@ def residual_function(model, xi, theta, t, lap_H0, lap_V0) -> torch.Tensor:
     lap_Hz = lap_H0 + t_norm * lap_V0 + lap_U
 
     # PDE residual
-    r = model.map_r(xi)
-    r_weight = torch.clamp(r**2, max=1.0)
-    R = r_weight * (d2U_dt2 - lap_Hz)
+    # r = model.map_r(xi)
+    # r_weight = torch.clamp(r**2, max=1.0)
+    R = d2U_dt2 - lap_Hz # not using r_weight to avoid inf values to r->0
 
     return torch.mean(R**2)
     
@@ -120,13 +120,13 @@ def train_time_marching(
     N_global = int(0.75 * cfg.N_pde)
     N_int = cfg.N_pde - N_global
 
-    xi_global = cfg.xi_min + torch.rand(N_global,1,dtype=torch.float32, device=device) * (cfg.xi_max - cfg.xi_min)
-    theta_global = torch.rand(N_global,1,dtype=torch.float32, device=device) * 2.0 * np.pi
+    xi_global = cfg.xi_min + torch.rand(N_global,1,dtype=torch.float64, device=device) * (cfg.xi_max - cfg.xi_min)
+    theta_global = torch.rand(N_global,1,dtype=torch.float64, device=device) * 2.0 * np.pi
 
     # cartesian sampling
     band_half_width = 3.0*cfg.delta
-    x_int = (cfg.x_interface - band_half_width) + torch.rand(N_int, 1, dtype=torch.float32, device=device) * (2.0 * band_half_width)
-    y_int = cfg.y_start + torch.rand(N_int, 1, dtype=torch.float32, device=device) * (cfg.y_end - cfg.y_start)
+    x_int = (cfg.x_interface - band_half_width) + torch.rand(N_int, 1, dtype=torch.float64, device=device) * (2.0 * band_half_width)
+    y_int = cfg.y_start + torch.rand(N_int, 1, dtype=torch.float64, device=device) * (cfg.y_end - cfg.y_start)
     _, xi_int, theta_int = current_model.cart_to_xi_theta(x_int, y_int)
 
     xi_const = torch.cat([xi_global, xi_int], dim=0).detach().requires_grad_(True)
@@ -149,7 +149,7 @@ def train_time_marching(
         current_model.prev_model = prev_model
 
         # random time for curr time window
-        t_col = (t_w_start + torch.rand(cfg.N_pde,1,dtype=torch.float32, device=device) * dt_window).requires_grad_(True)
+        t_col = (t_w_start + torch.rand(cfg.N_pde,1,dtype=torch.float64, device=device) * dt_window).requires_grad_(True)
 
         # Adam optimizer
         print("==== Adam Training ==== \n")
@@ -215,3 +215,66 @@ def train_time_marching(
 
     return trained_models
 
+
+def train_standard(model, adam_epochs: int = 5000, lbfgs_max_iter: int = 2000, lr_adam: float = 5e-4, lr_lbfgs: float = 1.0, N_pde: int = cfg.N_pde, device: str = "cpu"):
+    model = model.to(device)
+    model.t_start = cfg.tau_start
+    model.prev_model = None
+
+    N_global = int(0.75 * N_pde)
+    N_int = N_pde - N_global
+
+    xi_global = cfg.xi_min + torch.rand(N_global, 1, dtype=torch.float64, device=device) * (cfg.xi_max - cfg.xi_min)
+    theta_global = torch.rand(N_global, 1, dtype=torch.float64, device=device) * 2.0 * np.pi
+
+    band_half_width = 3.0 * cfg.delta
+    x_int = (cfg.x_interface - band_half_width) + torch.rand(N_int, 1, dtype=torch.float32, device=device) * (2.0 * band_half_width)
+    y_int = cfg.y_start + torch.rand(N_int, 1, dtype=torch.float64, device=device) * (cfg.y_end - cfg.y_start)
+    _, xi_int, theta_int = model.cart_to_xi_theta(x_int, y_int)
+
+    xi_col = torch.cat([xi_global, xi_int], dim=0).detach().requires_grad_(True)
+    theta_col = torch.cat([theta_global, theta_int], dim=0).detach().requires_grad_(True)
+
+    t_col = (cfg.tau_start + torch.rand(N_pde, 1, dtype=torch.float64, device=device) * (cfg.tau_end - cfg.tau_start)).requires_grad_(True)
+
+    r_col = model.map_r(xi_col)
+    H0_init = model.gaussian_pulse(r_col, theta_col)
+    lap_H0 = compute_laplacian(H0_init, xi_col, theta_col, model, create_graph=False).detach()
+    lap_V0 = torch.zeros_like(lap_H0)
+
+    print("==== Adam Training (Full Domain) ====")
+    optim_adam = torch.optim.Adam(model.parameters(), lr=lr_adam)
+    model.train()
+
+    for epoch in range(1, adam_epochs + 1):
+        optim_adam.zero_grad()
+        loss = residual_function(model, xi_col, theta_col, t_col, lap_H0, lap_V0)
+        loss.backward()
+        optim_adam.step()
+
+        if epoch == 1 or epoch % 500 == 0 or epoch == adam_epochs:
+            print(f"Adam Epoch: {epoch:05d}/{adam_epochs} | Loss: {loss.item():.6e}")
+
+    print("\n==== L-BFGS Optimizer (Full Domain) ====")
+    optimizer_lbfgs = torch.optim.LBFGS(
+        model.parameters(),
+        lr=lr_lbfgs,
+        max_iter=lbfgs_max_iter,
+        history_size=50,
+        line_search_fn="strong_wolfe"
+    )
+
+    lbfgs_step = [0]
+    def closure():
+        optimizer_lbfgs.zero_grad()
+        loss = residual_function(model, xi_col, theta_col, t_col, lap_H0, lap_V0)
+        loss.backward()
+        if lbfgs_step[0] % 100 == 0:
+            print(f"L-BFGS Step: {lbfgs_step[0]:04d} | Loss: {loss.item():.6e}")
+        lbfgs_step[0] += 1
+        return loss
+
+    optimizer_lbfgs.step(closure)
+
+    model.eval()
+    return model
