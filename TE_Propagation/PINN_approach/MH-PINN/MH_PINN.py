@@ -1,4 +1,5 @@
 import torch 
+torch.set_default_dtype(torch.float64)
 import numpy as np
 import torch.nn as nn
 import Config as cfg
@@ -34,8 +35,8 @@ class MH_PINN(nn.Module):
         # geometry variables & Coordinate Mapping
         self.R_in = R_in
         self.L = L
-        self.xc = float(center[0]) # get x
-        self.yc = float(center[1]) # get y
+        self.xc = float(center[0]) # get x | previous version was float
+        self.yc = float(center[1]) # get y | previous version was float
         self.t_start = t_start
         self.prev_model = None
 
@@ -203,19 +204,21 @@ if __name__ == "__main__":
         gauss_pulse=(2.0, 0.5, 0.3, 0.1),
         t_start=cfg.tau_start
     )
+    
+    model = model.double()
 
     # training
     num_windows = 15
-    trained_models = [fn.train_standard( # or using train_time_merching
+    trained_models = fn.train_time_marching( # or using train_time_merching
         model=model,
-        #num_windows=num_windows,
+        num_windows=num_windows,
         adam_epochs=1000,
         lbfgs_max_iter=1000,
         lr_adam=5e-4,
         lr_lbfgs=1.0,
-        N_pde=30000, # do not use for time-merching approach
+        #N_pde=30000, # do not use for time-merching approach
         device=str(device)
-    )]
+    )
 
     # plot and csv
     x_vals = np.linspace(cfg.x_start, cfg.x_end, 200)
