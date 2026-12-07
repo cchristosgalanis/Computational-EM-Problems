@@ -91,8 +91,6 @@ def residual_function(model, xi, theta, t, lap_H0, lap_V0) -> torch.Tensor:
     lap_Hz = lap_H0 + t_norm * lap_V0 + lap_U
 
     # PDE residual
-    # r = model.map_r(xi)
-    # r_weight = torch.clamp(r**2, max=1.0)
     R = d2U_dt2 - lap_Hz # not using r_weight to avoid inf values to r->0
 
     return torch.mean(R**2)
